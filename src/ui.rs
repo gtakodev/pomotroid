@@ -124,11 +124,12 @@ impl From<&Theme> for Ink {
         let line = rgba(t.background_lightest);
         let fg = rgba(t.foreground);
         let muted = rgba(t.foreground_darker);
-        let muted_is_readable = [bg, panel.mix(line, 0.13)].into_iter().all(|surface| {
-            let text = muted.luminance() + 0.05;
-            let fill = surface.luminance() + 0.05;
-            text.max(fill) / text.min(fill) >= 4.5
-        });
+        let muted_is_readable = muted.a == 1.0
+            && [bg, panel.mix(line, 0.13)].into_iter().all(|surface| {
+                let text = muted.luminance() + 0.05;
+                let fill = surface.luminance() + 0.05;
+                text.max(fill) / text.min(fill) >= 4.5
+            });
         Self {
             bg,
             panel,
@@ -296,15 +297,7 @@ fn timer_view(state: &State, ink: Ink) -> El {
         .child(el().grow(1.0).min_h(14.0))
         .child(
             el().size(FACE_WIDTH, 228.0)
-                .child(crate::reactor::view(
-                    avatar,
-                    phase,
-                    status,
-                    state.visual_time,
-                    state.pulse(),
-                    celebration.unwrap_or(-1.0),
-                    accent,
-                ))
+                .child(crate::reactor::view(state, accent))
                 .child(
                     button("boop", &boop, ink)
                         .size(164.0, 160.0)
@@ -465,7 +458,7 @@ fn timer_display(state: &State, phase: Phase, status: Status, accent: Color, ink
 
 fn round_meter(state: &State, accent: Color, ink: Ink) -> El {
     let current = state.timer.round();
-    let total = state.prefs.work_rounds;
+    let total = state.timer.cycle_rounds();
     let completed = state.timer.completed_work();
     row()
         .w_full()
@@ -507,10 +500,26 @@ fn round_meter(state: &State, accent: Color, ink: Ink) -> El {
 }
 
 fn timer_controls(state: &State, status: Status, ink: Ink) -> El {
-    let (verb, action, symbol) = match status {
-        Status::Running => ("Pause", "Pause timer", &PAUSE),
-        Status::Paused => ("Resume", "Resume timer", &PLAY),
-        _ => ("Start", "Start timer", &PLAY),
+    let phase_id = state.phase_id;
+    let (verb, action, symbol, command) = match status {
+        Status::Running => (
+            "Pause",
+            "Pause timer",
+            &PAUSE,
+            TimerAction::Pause { phase_id },
+        ),
+        Status::Paused => (
+            "Resume",
+            "Resume timer",
+            &PLAY,
+            TimerAction::Resume { phase_id },
+        ),
+        _ => (
+            "Start",
+            "Start timer",
+            &PLAY,
+            TimerAction::Start { phase_id },
+        ),
     };
     let muted = state.prefs.volume == 0;
     let secondary = |key, action, name, symbol| {
@@ -539,34 +548,41 @@ fn timer_controls(state: &State, status: Status, ink: Ink) -> El {
         .gradient(ink.well(), ink.bg)
         .border_gradient(1.0, Color::BLACK.alpha(0.55), ink.line.alpha(0.44))
         .child(
-            button("start-pause", action, ink)
+            // Rune dispatches queued presses by path. Keep the leaf key for focus
+            // while giving each displayed command its own path.
+            el().key(format!("timer-{verb}-{phase_id}"))
                 .grow(1.0)
                 .h(55.0)
-                .gradient(
-                    if ink.on_accent() == Color::BLACK {
-                        ink.accent.mix(Color::WHITE, 0.24)
-                    } else {
-                        ink.accent.mix(Color::BLACK, 0.10)
-                    },
-                    ink.accent,
-                )
-                .border_gradient(1.0, Color::WHITE.alpha(0.60), ink.on_accent().alpha(0.48))
-                .shadow(3.0, 0.0, ink.accent.mix(Color::BLACK, 0.60))
-                .shadow(4.0, 10.0, Color::BLACK.alpha(0.46))
-                .hover(Color::WHITE.alpha(0.16))
-                .press_scale(0.96)
-                .help(action)
-                .on_press_tx(|state: &mut State, tx| state.play_timer(TimerAction::Toggle, tx))
                 .child(
-                    row()
-                        .center()
-                        .gap(7.0)
-                        .a11y_hidden()
-                        .child(glyph(symbol, 24.0, ink.on_accent()))
+                    button("start-pause", action, ink)
+                        .w_full()
+                        .h_full()
+                        .gradient(
+                            if ink.on_accent() == Color::BLACK {
+                                ink.accent.mix(Color::WHITE, 0.24)
+                            } else {
+                                ink.accent.mix(Color::BLACK, 0.10)
+                            },
+                            ink.accent,
+                        )
+                        .border_gradient(1.0, Color::WHITE.alpha(0.60), ink.on_accent().alpha(0.48))
+                        .shadow(3.0, 0.0, ink.accent.mix(Color::BLACK, 0.60))
+                        .shadow(4.0, 10.0, Color::BLACK.alpha(0.46))
+                        .hover(Color::WHITE.alpha(0.16))
+                        .press_scale(0.96)
+                        .help(action)
+                        .on_press_tx(move |state: &mut State, tx| state.play_timer(command, tx))
                         .child(
-                            text(verb)
-                                .font(TextStyle::new(18.0, 760.0))
-                                .color(ink.on_accent()),
+                            row()
+                                .center()
+                                .gap(7.0)
+                                .a11y_hidden()
+                                .child(glyph(symbol, 24.0, ink.on_accent()))
+                                .child(
+                                    text(verb)
+                                        .font(TextStyle::new(18.0, 760.0))
+                                        .color(ink.on_accent()),
+                                ),
                         ),
                 ),
         )
@@ -576,9 +592,15 @@ fn timer_controls(state: &State, status: Status, ink: Ink) -> El {
                 .on_press_tx(|state: &mut State, tx| state.play_timer(TimerAction::Reset, tx)),
         )
         .child(
-            secondary("skip", "Skip round", "Skip", &SKIP)
-                .help("Skip round")
-                .on_press_tx(|state: &mut State, tx| state.play_timer(TimerAction::Skip, tx)),
+            el().key(format!("skip-phase-{phase_id}"))
+                .size(53.0, 55.0)
+                .child(
+                    secondary("skip", "Skip round", "Skip", &SKIP)
+                        .help("Skip round")
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.play_timer(TimerAction::SkipPhase { phase_id }, tx);
+                        }),
+                ),
         )
         .child(
             secondary(
@@ -1220,7 +1242,7 @@ fn theme_sample(theme: &Theme, current: &str, ink: Ink) -> El {
     let preview = Ink::from(theme);
     let name = theme.name.clone();
     let selected = current == name;
-    let key = format!("theme-{}", name.to_lowercase().replace(' ', "-"));
+    let key = format!("theme-{}", name.replace('%', "%25").replace('/', "%2F"));
     button(key, &name, ink)
         .checked(selected)
         .w_full()

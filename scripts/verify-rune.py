@@ -54,8 +54,10 @@ def check_motion(binary, directory):
                     {"t": 0.85, "key": "visual-motion"}, {"t": 1, "key": "settings"},
                 ]
             script.write_text(json.dumps(actions), encoding="utf-8")
-            # Both captures fall in the same break, after its automatic start.
-            for scene in ("timer", "focus-finish"):
+            # Compare the pilots without the moving chamber layers. Check the
+            # whole chamber in reduced-motion mode, including the celebration.
+            scenes = ("pilot-idle", "pilot-focus-finish") if motion else ("timer", "focus-finish")
+            for scene in scenes:
                 snapshots = []
                 for at in ("4.25", "4.75"):
                     subprocess.run([

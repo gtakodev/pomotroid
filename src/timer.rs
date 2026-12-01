@@ -108,6 +108,7 @@ enum Clock {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Timer {
     config: TimerConfig,
+    cycle_rounds: u32,
     phase: Phase,
     clock: Clock,
     round: u32,
@@ -118,6 +119,7 @@ impl Timer {
     pub fn new(config: TimerConfig) -> Self {
         Self {
             config,
+            cycle_rounds: config.rounds,
             phase: Phase::Work,
             clock: Clock::Ready,
             round: 1,
@@ -140,6 +142,10 @@ impl Timer {
 
     pub fn round(&self) -> u32 {
         self.round
+    }
+
+    pub fn cycle_rounds(&self) -> u32 {
+        self.cycle_rounds
     }
 
     pub fn completed_work(&self) -> u64 {
@@ -202,7 +208,9 @@ impl Timer {
     pub fn configure(&mut self, config: TimerConfig) -> Option<TimerEvent> {
         let previous = self.config.duration(self.phase);
         self.config = config;
-        self.round = self.round.min(config.rounds);
+        if self.phase == Phase::Work && self.round == 1 && self.clock == Clock::Ready {
+            self.cycle_rounds = config.rounds;
+        }
         if self.config.duration(self.phase) != previous {
             return self.reset();
         }
@@ -238,18 +246,19 @@ impl Timer {
         self.phase = match phase {
             Phase::Work => {
                 self.completed_work = self.completed_work.saturating_add(1);
-                if self.round >= self.config.rounds {
+                if self.round == self.cycle_rounds {
                     Phase::LongBreak
                 } else {
                     Phase::ShortBreak
                 }
             }
-            Phase::ShortBreak if self.round < self.config.rounds => {
+            Phase::ShortBreak => {
                 self.round += 1;
                 Phase::Work
             }
-            Phase::ShortBreak | Phase::LongBreak => {
+            Phase::LongBreak => {
                 self.round = 1;
+                self.cycle_rounds = self.config.rounds;
                 Phase::Work
             }
         };

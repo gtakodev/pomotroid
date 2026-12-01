@@ -45,8 +45,12 @@ enum Page {
 #[derive(Clone, Copy)]
 enum TimerAction {
     Toggle,
+    Start { phase_id: u64 },
+    Resume { phase_id: u64 },
+    Pause { phase_id: u64 },
     Reset,
     Skip,
+    SkipPhase { phase_id: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,8 +65,10 @@ struct State {
     activity: Option<ActivityLog>,
     themes: Vec<Theme>,
     timer: Timer,
+    phase_id: u64,
     desktop: Desktop,
     window: Option<WindowHandle>,
+    window_visible: bool,
     always_on_top: Option<bool>,
     app: Option<AppHandle<Self>>,
     shortcuts: Shortcuts,
@@ -80,6 +86,7 @@ struct State {
     celebration_started: Option<f64>,
     system_reduced_motion: Cell<bool>,
     headless: bool,
+    pilot_only: bool,
 }
 
 fn timer_config(prefs: &Preferences) -> TimerConfig {
@@ -154,8 +161,10 @@ impl State {
             activity,
             themes,
             timer,
+            phase_id: 0,
             desktop,
             window: None,
+            window_visible: true,
             always_on_top: None,
             app,
             shortcuts: Shortcuts::default(),
@@ -173,6 +182,7 @@ impl State {
             celebration_started: None,
             system_reduced_motion: Cell::new(false),
             headless,
+            pilot_only: false,
         }
     }
 
@@ -228,19 +238,30 @@ impl State {
 
     fn play_timer(&mut self, action: TimerAction, tx: &mut Tx) {
         self.advance_to(tx.clock(), tx);
-        let cue = match (action, self.timer.status()) {
-            (TimerAction::Toggle, Status::Running) => Cue::Pause,
-            (TimerAction::Toggle, _) => Cue::Start,
-            (TimerAction::Reset, _) => Cue::Reset,
-            (TimerAction::Skip, _) => Cue::Click,
-        };
-        self.desktop.cue(cue, self.prefs.volume);
-        let event = match action {
-            TimerAction::Toggle => self.timer.toggle(),
-            TimerAction::Reset => self.timer.reset(),
-            TimerAction::Skip => self.timer.skip(),
+        let event = match (action, self.timer.status()) {
+            (TimerAction::Toggle, _) => self.timer.toggle(),
+            (TimerAction::Start { phase_id }, Status::Ready | Status::Waiting)
+            | (TimerAction::Resume { phase_id }, Status::Paused)
+            | (TimerAction::Pause { phase_id }, Status::Running)
+                if phase_id == self.phase_id =>
+            {
+                self.timer.toggle()
+            }
+            (TimerAction::Reset, _) => self.timer.reset(),
+            (TimerAction::Skip, _) => self.timer.skip(),
+            (TimerAction::SkipPhase { phase_id }, _) if phase_id == self.phase_id => {
+                self.timer.skip()
+            }
+            _ => None,
         };
         if let Some(event) = event {
+            let cue = match event {
+                TimerEvent::Started(_) | TimerEvent::Resumed(_) => Cue::Start,
+                TimerEvent::Paused(_) => Cue::Pause,
+                TimerEvent::Reset(_) => Cue::Reset,
+                _ => Cue::Click,
+            };
+            self.desktop.cue(cue, self.prefs.volume);
             self.handle_timer_event(event, tx);
         }
         self.schedule(tx);
@@ -263,6 +284,13 @@ impl State {
         if !matches!(event, TimerEvent::Tick(_)) {
             self.visual_clock = tx.clock();
             self.impact = 1.0;
+            match tx.focused() {
+                Some("start-pause") => tx.focus_when_shown("start-pause", tx.focus_visible()),
+                Some("skip") if matches!(event, TimerEvent::Completed { .. }) => {
+                    tx.focus_when_shown("skip", tx.focus_visible());
+                }
+                _ => {}
+            }
         }
         let log = match event {
             TimerEvent::Started(phase) => Some((phase, "started")),
@@ -296,6 +324,7 @@ impl State {
                 }
             }
             TimerEvent::Completed { next, .. } => {
+                self.phase_id += 1;
                 let celebrate = event.celebrates_focus();
                 self.celebration_started = celebrate.then_some(tx.clock());
                 self.desktop.publish("idle");
@@ -364,7 +393,8 @@ impl State {
                 || self.impact > 0.0
                 || self.celebration_started.is_some())
             && (self.headless
-                || (self.app.as_ref().is_some_and(AppHandle::is_visible)
+                || (self.window_visible
+                    && self.app.as_ref().is_some_and(AppHandle::is_visible)
                     && !self.window_minimized()))
     }
 
@@ -562,6 +592,13 @@ fn view(state: &State, cx: &mut rune::Cx<State>) -> rune::El {
     ui::view(state, cx)
 }
 
+fn prepare_focus_finish(state: &mut State) {
+    state.timer.toggle();
+    state.timer.advance(Duration::from_secs(
+        u64::from(state.timer.total_seconds()) - 2,
+    ));
+}
+
 fn spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some(SIZE),
@@ -576,11 +613,11 @@ fn spec() -> AppSpec<State> {
             ("options", |state| state.drawer = Some(Page::Options)),
             ("themes", |state| state.drawer = Some(Page::Themes)),
             ("avatars", |state| state.drawer = Some(Page::Avatars)),
-            ("focus-finish", |state| {
-                state.timer.toggle();
-                state.timer.advance(Duration::from_secs(
-                    u64::from(state.timer.total_seconds()) - 2,
-                ));
+            ("focus-finish", prepare_focus_finish),
+            ("pilot-idle", |state| state.pilot_only = true),
+            ("pilot-focus-finish", |state| {
+                prepare_focus_finish(state);
+                state.pilot_only = true;
             }),
             ("about", |state| state.drawer = Some(Page::About)),
             ("short-break", |state| {
@@ -621,6 +658,13 @@ fn main() {
                 state.schedule(tx);
             }
         })
+        .on_visibility(|state, visible, tx| {
+            state.window_visible = visible;
+            state.visual_clock = tx.clock();
+            if visible {
+                state.schedule(tx);
+            }
+        })
         .on_close(on_close);
     let handle = app.handle();
     let opened = handle.clone();
@@ -636,4 +680,101 @@ fn main() {
             });
         })
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn runtime(prepare: impl FnOnce(&mut State)) -> Runtime<State> {
+        let mut state = State::new(true, None);
+        prepare(&mut state);
+        let mut runtime = App::new(spec())
+            .init(move || state)
+            .headless_runtime(SIZE, Env::new(false, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn queue_press(runtime: &mut Runtime<State>, key: &str) {
+        let (x, y) = runtime.find(key).expect(key);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+    }
+
+    #[test]
+    fn queued_start_does_not_pause_an_automatically_started_break() {
+        let mut runtime = runtime(|state| {
+            state.timer.skip();
+        });
+        queue_press(&mut runtime, "start-pause");
+        runtime.frame(1.5);
+        runtime.update(|state, _| {
+            assert_eq!(state.timer.phase(), Phase::ShortBreak);
+            assert_eq!(state.timer.status(), Status::Running);
+        });
+
+        queue_press(&mut runtime, "start-pause");
+        runtime.frame(0.1);
+        runtime.update(|state, _| assert_eq!(state.timer.status(), Status::Paused));
+    }
+
+    #[test]
+    fn queued_skip_only_completes_the_displayed_phase() {
+        for (elapsed, celebration) in [(1.9, false), (2.0, true)] {
+            let mut runtime = runtime(prepare_focus_finish);
+            queue_press(&mut runtime, "skip");
+            runtime.frame(elapsed);
+            runtime.update(|state, _| {
+                assert_eq!(state.timer.phase(), Phase::ShortBreak);
+                assert_eq!(state.timer.completed_work(), 1);
+                assert_eq!(state.celebration_started.is_some(), celebration);
+            });
+        }
+    }
+
+    #[test]
+    fn similar_theme_names_are_independently_selectable_and_muted_text_stays_visible() {
+        let mut runtime = runtime(|state| {
+            let mut theme = state.themes[0].clone();
+            theme.name = "My Theme".into();
+            theme.background = 0x000000ff;
+            theme.background_light = 0x000000ff;
+            theme.background_lightest = 0x000000ff;
+            theme.foreground = 0xd0d0d0ff;
+            theme.foreground_darker = 0xffffff00;
+            let mut opaque = theme.clone();
+            opaque.name = "My-Theme".into();
+            opaque.foreground_darker = 0xffffffff;
+            state.themes = vec![theme, opaque];
+            state.drawer = Some(Page::Themes);
+        });
+        for (name, status_color) in [("My Theme", "#d0d0d0ff"), ("My-Theme", "#ffffffff")] {
+            let key = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.label.as_deref() == Some(name))
+                .and_then(|element| element.key)
+                .expect(name);
+            queue_press(&mut runtime, &key);
+            runtime.frame(0.1);
+            runtime.update(|state, _| {
+                assert_eq!(state.prefs.theme.as_deref(), Some(name));
+                state.drawer = None;
+            });
+            runtime.frame(0.1);
+            let ready = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.text.as_deref() == Some("Ready"))
+                .expect("timer status");
+            assert_eq!(
+                ready.text_color.map(|color| color.hex()).as_deref(),
+                Some(status_color)
+            );
+            runtime.update(|state, _| state.drawer = Some(Page::Themes));
+            runtime.frame(0.1);
+        }
+    }
 }

@@ -2,7 +2,7 @@ mod clack;
 mod luma;
 pub(crate) use luma::setup_images;
 
-use crate::avatar::Avatar;
+use crate::{State, avatar::Avatar};
 use std::cell::{OnceCell, RefCell};
 use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
@@ -495,15 +495,12 @@ fn confetti(progress: f32, accent: Color) -> El {
     canvas(shape).absolute(0.0, 0.0).size(W as f32, H as f32)
 }
 
-pub fn view(
-    avatar: Avatar,
-    phase: Phase,
-    status: Status,
-    time: f32,
-    pulse: f32,
-    celebration: f32,
-    accent: Color,
-) -> El {
+pub fn view(state: &State, accent: Color) -> El {
+    let phase = state.timer.phase();
+    let status = state.timer.status();
+    let time = state.visual_time;
+    let pulse = state.pulse();
+    let celebration = state.celebration_progress().unwrap_or(-1.0);
     CHAMBERS.with_borrow_mut(|cache| {
         let slot = &mut cache[match phase {
             Phase::Work => 0,
@@ -514,7 +511,7 @@ pub fn view(
             *slot = Some(Chamber::new(phase, accent));
         }
         let chamber = slot.as_ref().expect("initialized chamber");
-        let pilot = match avatar {
+        let pilot = match state.prefs.avatar {
             Avatar::Tomato => tomato(
                 chamber
                     .tomato
@@ -527,9 +524,11 @@ pub fn view(
             Avatar::Clack => clack::view(phase, status, time, pulse, celebration, accent),
             Avatar::Luma => luma::view(phase, status, time, pulse, celebration, accent),
         };
-        el().key("reactor")
-            .size(W as f32, H as f32)
-            .a11y_hidden()
+        let reactor = el().key("reactor").size(W as f32, H as f32).a11y_hidden();
+        if state.pilot_only {
+            return reactor.child(pilot);
+        }
+        reactor
             .child(plate(&chamber.backdrop, 0.0, 0.0, W as f32, H as f32).radius(10.0))
             .child(light_trails(time, pulse, accent, false))
             .child(pilot)
