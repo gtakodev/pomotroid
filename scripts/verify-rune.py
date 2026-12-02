@@ -7,6 +7,10 @@ import tempfile
 from pathlib import Path
 
 
+# Rune renders every replay frame, including when only the tree is requested.
+REPLAY_OPTIONS = ("--fps", "12", "--scale", "1")
+
+
 def accessible_nodes(node):
     yield node
     for child in node.get("children", []):
@@ -18,7 +22,7 @@ def check(binary, directory, name, actions, at, expected, scene="timer"):
     tree = directory / f"{name}-tree.json"
     script.write_text(json.dumps(actions), encoding="utf-8")
     subprocess.run(
-        [binary, "--scene", scene, "--script", script, "--at", str(at), "--tree", tree],
+        [binary, "--scene", scene, "--script", script, "--at", str(at), *REPLAY_OPTIONS, "--tree", tree],
         check=True,
         timeout=60,
     )
@@ -43,15 +47,15 @@ def check_motion(binary, directory):
     portraits = set()
     for pilot in ("tomato", "luma", "clack"):
         choose = [
-            {"t": 0.1, "key": "choose-avatar"}, {"t": 0.25, "key": f"avatar-{pilot}"},
-            {"t": 0.4, "type": "key", "name": "Escape"},
+            {"t": 0.1, "key": "choose-avatar"}, {"t": 0.35, "key": f"avatar-{pilot}"},
+            {"t": 0.6, "type": "key", "name": "Escape"},
         ]
         for motion in (True, False):
             actions = choose.copy()
             if not motion:
                 actions += [
-                    {"t": 0.55, "key": "settings"}, {"t": 0.7, "key": "tab-options"},
-                    {"t": 0.85, "key": "visual-motion"}, {"t": 1, "key": "settings"},
+                    {"t": 0.8, "key": "settings"}, {"t": 1.0, "key": "tab-options"},
+                    {"t": 1.2, "key": "visual-motion"}, {"t": 1.4, "key": "settings"},
                 ]
             script.write_text(json.dumps(actions), encoding="utf-8")
             # Compare the pilots without the moving chamber layers. Check the
@@ -62,8 +66,8 @@ def check_motion(binary, directory):
                 for at in ("4.25", "4.75"):
                     subprocess.run([
                         binary, "--scene", scene, "--script", script, "--at", at,
-                        "--scale", "1", "--crop", "reactor", "--snap", png,
-                    ], check=True, timeout=60, capture_output=True)
+                        *REPLAY_OPTIONS, "--crop", "reactor", "--snap", png,
+                    ], check=True, timeout=60, stdout=subprocess.DEVNULL)
                     snapshots.append(png.read_bytes())
                 if (snapshots[0] != snapshots[1]) != motion:
                     raise AssertionError(f"{pilot} movement in {scene} disagrees with Animation={motion}")
